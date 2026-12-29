@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Remote script configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["user", "mac", "local", "public"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "user": { "type": "string", "minLength": 1, "description": "SSH and RDP username" },
+    "mac": {
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$",
+      "description": "MAC address of the target, e.g. 78:45:C4:17:CE:11"
+    },
+    "broadcast": { "type": "string", "format": "ipv4", "description": "LAN broadcast address for Wake-on-LAN" },
+    "maxWait": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 90, "description": "Seconds to wait for wake or sleep" },
+    "local": {
+      "type": "object",
+      "description": "Settings used in LAN mode",
+      "additionalProperties": false,
+      "required": ["host", "wolPort", "sshPort", "rdpPort"],
+      "properties": {
+        "host": { "$ref": "#/$def/host" },
+        "wolPort": { "$ref": "#/$def/port" },
+        "sshPort": { "$ref": "#/$def/port" },
+        "rdpPort": { "$ref": "#/$def/port" }
+      }
+    },
+    "public": {
+      "type": "object",
+      "description": "Settings used in WAN mode",
+      "additionalProperties": false,
+      "required": ["host", "wolPort", "sshPort", "rdpPort", "tunnelPort"],
+      "properties": {
+        "host": { "$ref": "#/$def/host" },
+        "wolPort": { "$ref": "#/$def/port" },
+        "sshPort": { "$ref": "#/$def/port" },
+        "rdpPort": { "$ref": "#/$def/port" },
+        "tunnelPort": { "$ref": "#/$def/port", "description": "Local port for the SSH tunnel" }
+      }
+    }
+  },
+  "$def": {
+    "host": { "type": "string", "minLength": 1, "description": "Hostname or IP address" },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+  }
+}
