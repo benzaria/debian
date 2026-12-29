@@ -1,16 +1,18 @@
 <#
 .SYNOPSIS
-    Zips debian.ps1 and config.json with a password from .env and publishes a GitHub release.
+    Zips debian.ps1, config.json and config.schema.json with a ZIP_PASSWORD from .env and publishes a GitHub release.
+
 .EXAMPLE
-    .\release.ps1
+    ./release.ps1
 .EXAMPLE
-    .\release.ps1 -Tag v1.2.0 -Notes "Added sleep action"
+    ./release.ps1 -Tag v1.2.0 -Message "Added sleep action"
 #>
+
 [CmdletBinding()]
 param(
-    [string]$Tag = "v$(Get-Date -Format 'yyyy.MM.dd-HHmm')",
-    [string]$Message = "Release $Tag",
-    [string]$Notes = "Encrypted package (open with 7-Zip)."
+    [Alias('t')][string]$Tag = "v$(Get-Date -Format 'yyyy.MM.dd-HHmm')",
+    [Alias('m')][string]$Message = "Release $Tag",
+    [Alias('n')][string]$Notes = "Encrypted package (open with 7-Zip)."
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,9 +58,9 @@ try {
 
     # --- Zip (AES-256) ---
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }   # 7z would add to an old zip
-    & $sevenZip a -tzip -mem=AES256 "-p$password" $zip $files | Out-Null
+    & $sevenZip a -tzip -mem=AES256 "-p$password" $zip $files >$null
     Assert-LastExit 'Creating the zip'
-    & $sevenZip t "-p$password" $zip | Out-Null
+    & $sevenZip t "-p$password" $zip >$null
     Assert-LastExit 'Testing the zip'
 
     # --- Commit and push the source ---
