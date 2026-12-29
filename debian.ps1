@@ -1,3 +1,17 @@
+<#
+.SYNOPSIS
+    Remote control over personal debian server.
+
+.EXAMPLE
+    ./debian.ps1
+.EXAMPLE
+    ./debian.ps1 -lan wake
+.EXAMPLE
+    ./debian.ps1 ssh wan -wake
+.EXAMPLE
+    ./debian -wan rdp-ssh -u debian
+#>
+
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
@@ -8,10 +22,10 @@ param(
     [ValidateSet('lan', 'wan', '')]
     [string]$Mode = '',
 
-    [Alias('u')]
+    [Alias('u', 'User')]
     [string]$SshUser,
 
-    [Alias('h')]
+    [Alias('h', 'Host')]
     [string]$HostName,
 
     [Alias('p')]
@@ -32,8 +46,8 @@ param(
     
     [switch]$Lan,       # set mode as lan
     [switch]$Wan,       # set mode as wan
-    [switch]$Wake,      # wake before 'ssh'
-    [switch]$NoWake,    # skip wake for 'rdp' and 'rdp-ssh'
+    [switch]$Wake,      # wake before 'ssh' and 'rdp'
+    [switch]$NoWake,    # skip wake for 'ssh' and 'rdp'
 
     [Alias('c')]
     [string]$Config
@@ -47,9 +61,7 @@ $script:ExitCode = 0
 # ---------------------------------------------------------
 function Get-Config {
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        throw "Config file not found: $Path"
-    }
+    if (-not (Test-Path -LiteralPath $Path)) { throw "Config file not found: $Path" }
     try {
         return Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     } catch {
@@ -133,9 +145,7 @@ function Send-MagicPacket {
     param([string]$MacAddress, [string]$Destination, [int]$DestinationPort)
 
     $hex = $MacAddress -replace '[-:.\s]', ''
-    if ($hex -notmatch '^[0-9a-fA-F]{12}$') {
-        throw "Invalid MAC address: '$MacAddress'"
-    }
+    if ($hex -notmatch '^[0-9a-fA-F]{12}$') { throw "Invalid MAC address: '$MacAddress'" }
     $macBytes = [byte[]](0..5 | ForEach-Object { [Convert]::ToByte($hex.Substring($_ * 2, 2), 16) })
     $packet   = [byte[]]((,0xFF * 6) + ($macBytes * 16))
 
@@ -143,8 +153,6 @@ function Send-MagicPacket {
     try {
         $udp.EnableBroadcast = $true
         [void]$udp.Send($packet, $packet.Length, $Destination, $DestinationPort)
-        <# $udp.Connect($Destination, $DestinationPort)
-        [void]$udp.Send($packet, $packet.Length) #>
     } finally {
         $udp.Dispose()
     }
@@ -164,9 +172,7 @@ function Invoke-Wake {
 
     # A sleeping PC can't answer ARP, so on the LAN the packet must be broadcast
     $destination = $wol.Host
-    <# if ($Mode -eq 'lan') {
-        $destination = if ($cfg.broadcast) { $cfg.broadcast } else { '255.255.255.255' }
-    } #>
+    if ($Mode -eq 'lan' -and $cfg.broadcast) { $destination = $cfg.broadcast }
 
     Write-Host "`nSending Wake-on-$label magic packet to ${destination}:$($wol.Port)..."
     Send-MagicPacket -MacAddress $MAC -Destination $destination -DestinationPort $wol.Port
@@ -322,7 +328,7 @@ function Invoke-RdpSsh {
             }
             Write-Host "`nReusing existing tunnel on port $localPort."
         } else {
-            if (-not $NoWake) {
+            if ($doWake) {
                 # In this action -p means the remote RDP port, so no WOL port override
                 if (-not (Invoke-Wake -ProbePort $effSshPort)) {
                     throw "Host did not come online. Use -NoWake to skip this check."
@@ -351,24 +357,23 @@ Usage: $FileName [action] [lan|wan] [options]
 
 Actions:
   wake        Send a magic packet to wake host
-  ssh         Connect via SSH (add -Wake to wake first)
-  rdp         Wake host (unless -NoWake) and launch direct RDP
+  sleep       Send a magic packet to suspend host
+  ssh         Connect via SSH
+  rdp         Connect via RDP
   rdp-ssh     wan: RDP through an SSH tunnel; lan: same as rdp
-  sleep       Send a magic packet to suspend the host
   help        Show this help message
 
 Options:
-  -u, -SshUser <user>    Override SSH username (and RDP, in rdp-ssh)
-  -h, -HostName <host>   Override target hostname or IP
-  -p, -Port <port>       wake: WOL port; ssh: SSH port; rdp: RDP port;
-                         rdp-ssh (tunnel): remote RDP port
+  -u, -User <user>       Override SSH username (and RDP, in rdp-ssh)
+  -h, -Host <host>       Override target hostname or IP
+  -p, -Port <port>       wake/sleep: WOL port; ssh: SSH port;
+                         rdp: RDP port; rdp-ssh: wan RDP port
   -m, -MAC <mac>         Override MAC address
   -Lan, -Wan             Same as the positional lan / wan
-  -MaxWait <seconds>     Wake timeout (default: config maxWait, else 90)
-  -SshPort <port>        SSH port (tunnel, and wake readiness check)
-  -TunnelPort <port>     Local tunnel port
-  -Wake                  Wake before ssh
-  -NoWake                Skip wake for rdp and rdp-ssh
+  -[No]Wake              Wake (or don't) before ssh/rdp; default: config "wake", else off
+  -MaxWait <seconds>     wake/sleep timeout (default: config maxWait, else 90)
+  -SshPort <port>        SSH port for tunnel and wake/sleep check
+  -TunnelPort <port>     SSH Local tunnel port for wan RDP server
   -c, -Config <path>     Config JSON (default: config.json beside the script)
 "@
 }
@@ -382,36 +387,29 @@ if ($Action -eq 'help') {
 }
 
 try {
-    # Get the symlink/script item
-    $scriptItem = Get-Item -LiteralPath $PSCommandPath
-
     # Follow all symlinks to the final real file (falls back to itself if not a symlink)
-    $script:Path = if ($scriptItem.LinkTarget) {
-        $scriptItem.ResolveLinkTarget($true).FullName
-    } else {
-        $scriptItem.FullName
-    }
-
+    $script:Item = Get-Item -LiteralPath $PSCommandPath
+    $script:Path = $(if ($script:Item.LinkTarget) { $script:Item.ResolveLinkTarget($true) } else { $script:Item }).FullName
     $script:Root = Split-Path -Parent $script:Path
 
-    # Resolved here: $script:Root can be empty in param defaults on Windows PowerShell 5.1
     if (-not $Config) { $Config = Join-Path $script:Root 'config.json' }
     $cfg = Get-Config -Path $Config
+
+    # Command line beats config; a missing config value means false
+    $keys = @($PSBoundParameters.Keys)
+    $wakeAt   = $keys.IndexOf('Wake')
+    $noWakeAt = $keys.IndexOf('NoWake')
+
+    if ($null -ne $cfg.wake -and $cfg.wake -isnot [bool]) {
+        throw "'wake' in the config must be true or false."
+    }
+    $doWake = if ($wakeAt -gt $noWakeAt) { [bool]$Wake }
+          elseif ($noWakeAt -gt $wakeAt) { -not $NoWake }
+            else                         { [bool]$cfg.wake }   # neither was passed
 
     $SshUser = Get-Setting $SshUser $cfg.user 'user'
     if (-not $PSBoundParameters.ContainsKey('MaxWait')) {
         $MaxWait = if ($cfg.maxWait) { $cfg.maxWait } else { 90 }
-    }
-
-    if (-not $Action) {
-        $key = Read-Choice -Prompt "Select action:" -Options @(
-            "[1] Wake-on-LAN/WAN",
-            "[2] SSH ($SshUser)",
-            "[3] RDP (direct)",
-            "[4] RDP over SSH tunnel (WAN)",
-            "[5] Sleep-on-LAN/WAN"
-        )
-        $Action = @('wake', 'ssh', 'rdp', 'rdp-ssh', 'sleep')[[int]$key - 1]
     }
 
     if (($Lan -and $Wan) -or ($Lan -and $Mode -eq 'wan') -or ($Wan -and $Mode -eq 'lan')) {
@@ -419,6 +417,17 @@ try {
     }
     if ($Lan) { $Mode = 'lan' }
     if ($Wan) { $Mode = 'wan' }
+
+    if (-not $Action) {
+        $key = Read-Choice -Prompt "Select action:" -Options @(
+            "[1] Wake-on-LAN/WAN",
+            "[2] Sleep-on-LAN/WAN"
+            "[3] SSH ($SshUser)",
+            "[4] RDP (direct)",
+            "[5] RDP over SSH tunnel (WAN)",
+        )
+        $Action = @('wake', 'sleep', 'ssh', 'rdp', 'rdp-ssh')[[int]$key - 1]
+    }
 
     if (-not $Mode -and -not $HostName) {
         $key = Read-Choice -Prompt "Select connection mode:" -Options @(
@@ -429,7 +438,7 @@ try {
     }
 
     # The MAC is only required for wake and sleep
-    if ($Action -in 'wake', 'sleep' -or ($Action -eq 'ssh' -and $Wake) -or ($Action -like 'rdp*' -and -not $NoWake)) {
+    if ($Action -in 'wake', 'sleep' -or $doWake) {
         $MAC = Get-Setting $MAC $cfg.mac 'mac'
     }
 
@@ -452,14 +461,14 @@ try {
         }
         'ssh' {
             $target = Resolve-Target -PortKey 'sshPort' -PortOverride $Port
-            if ($Wake -and -not (Invoke-Wake -ProbePort $target.Port)) {
-                throw "Host did not come online."
+            if ($doWake -and -not (Invoke-Wake -ProbePort $target.Port)) {
+                throw "Host did not come online. Use -NoWake to skip this check."
             }
             Invoke-Ssh -TargetHost $target.Host -TargetPort $target.Port
         }
         'rdp' {
             $target = Resolve-Target -PortKey 'rdpPort' -PortOverride $Port
-            if (-not $NoWake -and -not (Invoke-Wake -ProbePort $target.Port)) {
+            if ($doWake -and -not (Invoke-Wake -ProbePort $target.Port)) {
                 throw "Host did not come online. Use -NoWake to skip this check."
             }
             Invoke-Rdp -TargetHost $target.Host -TargetPort $target.Port
