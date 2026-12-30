@@ -2,5 +2,8 @@
 \!*
 __*
 
-config.json
 .env
+config.json
+
+dist/
+deprecated/
