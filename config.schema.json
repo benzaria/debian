@@ -7,14 +7,15 @@
   "properties": {
     "$schema": { "type": "string" },
     "user": { "type": "string", "minLength": 1, "description": "SSH and RDP username" },
+    "key": { "type": ["string", "null"], "minLength": 1, "description": "SSH identity file" },
     "mac": {
       "type": "string",
       "pattern": "^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$",
-      "description": "MAC address of the target, e.g. 78:45:C4:17:CE:11"
+      "description": "MAC address of the target, e.g. AA:BB:CC:DD:EE:FF"
     },
-    "broadcast": { "type": "string", "format": "ipv4", "description": "LAN broadcast address for Wake/Sleep-on-LAN" },
-    "maxWait": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 90, "description": "Seconds to wait for wake or sleep" },
-    "wake": { "type": "boolean", "default": false, "description": "Wake the host before ssh and rdp" },
+    "broadcast": { "type": ["string", "null"], "format": "ipv4", "description": "LAN broadcast address for Wake/Sleep-on-LAN" },
+    "maxWait": { "type": ["integer", "null"], "minimum": 1, "maximum": 3600, "default": 90, "description": "Seconds to wait for wake or sleep" },
+    "wake": { "type": ["boolean", "null"], "default": false, "description": "Wake the host before ssh and rdp" },
     "local": {
       "type": "object",
       "description": "Settings used in LAN mode",

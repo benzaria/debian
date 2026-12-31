@@ -3,11 +3,13 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('wake', 'sleep', 'ssh', 'scp', 'rdp', 'srdp', 'status', 'help', '')]
+    [ArgumentCompleter({
+        param($command, $parameter, $word)
+        'wake', 'sleep', 'ssh', 'scp', 'rdp', 'srdp', 'status', 'help' -like "$word*"
+    })]
     [string]$Action = '',
 
     [Parameter(Position = 1)]
-    [ValidateSet('lan', 'wan', '')]
     [string]$Mode = '',
 
     [Parameter(Position = 2)]
@@ -32,6 +34,9 @@ param(
     [ValidateRange(0, 3600)]
     [int]$MaxWait,
 
+    [Alias('i', 'Identity', 'Key')]
+    [string]$SshKey,
+
     [ValidateRange(1, 65535)]
     [int]$SshPort,
 
@@ -44,7 +49,10 @@ param(
     [switch]$NoWake,    # don't wake before connecting
 
     [Alias('c')]
-    [string]$Config
+    [string]$Config,
+
+    [Alias('args')]
+    [string]$ActionArgs = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,10 +82,10 @@ function Get-Setting {
 function Read-Choice {
     param([string]$Prompt, [string[]]$Options)
 
-    Write-Host $Prompt
+    Write-Out $Prompt
     $validKeys = [string[]](1..$Options.Count)
-    foreach ($i in $validKeys) { Write-Host "  [$i] $($Options[$i-1])" }
-    Write-Host "`nPress $($validKeys -join ', ') (Esc to cancel): " -NoNewline
+    foreach ($i in $validKeys) { Write-Out "  [${GREEN}${BOLD}$i${RESET}] $($Options[$i-1])" }
+    Write-Out "`nPress a number (or ${BRED}${BOLD}Esc${RESET} to cancel): " -nl
 
     $bottom = [Console]::CursorTop
     $top    = [Math]::Max(0, $bottom - ($Options.Count + 2))
@@ -124,6 +132,7 @@ function Get-ProbePort {
 
 function Test-TcpPort {
     param([string]$TargetHost, [int]$TargetPort)
+
     $client = [System.Net.Sockets.TcpClient]::new()
     try {
         $task = $client.ConnectAsync($TargetHost, $TargetPort)
@@ -139,23 +148,86 @@ function Test-TcpPort {
 function Wait-TcpPort {
     param([string]$TargetHost, [int]$TargetPort, [bool]$Open, [int]$Times = 1)
 
-    Write-Host "Waiting for ${TargetHost}:$TargetPort (max ${MaxWait}s)..."
-    $timer = [System.Diagnostics.Stopwatch]::StartNew()
-    $hits = 0
+    Write-Out "Waiting for ${TargetHost}:$TargetPort (max ${MaxWait}s)..."
+    $timer = [System.Diagnostics.Stopwatch]::StartNew(); $hits = 0
     while ($timer.Elapsed.TotalSeconds -lt $MaxWait) {
         if ((Test-TcpPort $TargetHost $TargetPort) -eq $Open) { $hits++ } else { $hits = 0 }
         if ($hits -ge $Times) {
             $state = if ($Open) { 'ONLINE' } else { 'OFFLINE' }
-            Write-Host "`n$TargetHost is $state! (after $([int]$timer.Elapsed.TotalSeconds)s)" -ForegroundColor Green
+            Write-Out "`n${GREEN}$TargetHost is $state! (after $([int]$timer.Elapsed.TotalSeconds)s)"
             return $true
         }
-        Write-Host "." -NoNewline
+        Write-Out '.' -nl
         Start-Sleep -Seconds 1
     }
 
     $state = if ($Open) { 'offline' } else { 'online' }
-    Write-Host "`nTimed out! $TargetHost is still $state." -ForegroundColor Yellow
+    Write-Out "`n${YELLOW}Timed out! $TargetHost is still $state."
     return $false
+}
+
+$script:GCloud = if ($env:OS -eq 'Windows_NT') { 'gcloud.cmd' } else { 'gcloud' }
+
+function Test-GCloudShell {
+    param([string]$TargetHost)
+    return ($TargetHost -eq 'gcloud-shell')
+}
+function Get-GCloudEnvironment {
+    $token = & $script:GCloud auth print-access-token
+    if ($LASTEXITCODE -ne 0) { throw "gcloud isn't logged in. Run 'gcloud auth login'." }
+    Invoke-RestMethod -Uri 'https://cloudshell.googleapis.com/v1/users/me/environments/default' -Headers @{ Authorization = "Bearer $token" }
+}
+
+# Starts Cloud Shell, then points the normal ssh/scp code at it
+function Connect-GCloudShell {
+    $cacheFile  = Join-Path ([IO.Path]::GetTempPath()) 'gcloud-shell.json'
+    $knownHosts = Join-Path $HOME '.ssh/gcloud_known_hosts'
+    $shell = $null
+
+    # Fast path: reuse the last address if it still answers
+    if (Test-Path -LiteralPath $cacheFile) {
+        try { $shell = Get-Content -LiteralPath $cacheFile -Raw | ConvertFrom-Json } catch { }
+        if ($shell -and -not (Test-TcpPort $shell.sshHost $shell.sshPort)) { $shell = $null }
+    }
+
+    if (-not $shell) {
+        Write-Out "`nStarting Cloud Shell..."
+        & $script:GCloud cloud-shell ssh --authorize-session --command=true
+        if ($LASTEXITCODE -ne 0) { throw "Could not start Cloud Shell (exit code $LASTEXITCODE)." }
+
+        $shell = Get-GCloudEnvironment
+        if ($shell.state -ne 'RUNNING') { throw "Cloud Shell is $($shell.state), not RUNNING." }
+
+        # New address: forget the old host key
+        Remove-Item -LiteralPath $knownHosts -ErrorAction SilentlyContinue
+        $shell | Select-Object sshHost, sshPort, sshUsername | ConvertTo-Json | Set-Content -LiteralPath $cacheFile
+    }
+
+    $script:HostName = $shell.sshHost
+    $script:SshPort  = $shell.sshPort
+    foreach ($name in 'local', 'public') {
+        if ($script:cfg.$name) { $script:cfg.$name | Add-Member -NotePropertyName sshPort -NotePropertyValue $shell.sshPort -Force }
+    }
+    if (-not $script:PSBoundParameters.ContainsKey('SshUser')) { $script:SshUser = $shell.sshUsername }
+
+    $key = if ($script:PSBoundParameters.ContainsKey('SshKey')) { $script:SshKey } else { Join-Path $HOME '.ssh/google_compute_engine' }
+    if (-not (Test-Path -LiteralPath $key)) { throw "SSH key not found: $key" }
+    $script:Identity = "-i `"$key`" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/gcloud_known_hosts"
+}
+
+function Start-Bin {
+    param(
+        [ValidateSet('ssh', 'scp', 'mstsc', 'gcloud')][string]$Bin,
+        [string]$Argument,
+        [string]$TargetHost = ''
+    )
+
+    $procBin  = $Bin
+    $procArgs = "$Argument $TargetHost"
+
+    Write-Debug "$procBin|$procArgs"
+    $proc = Start-Process -FilePath $procBin -ArgumentList $procArgs -NoNewWindow -Wait -PassThru
+    $script:ExitCode = $proc.ExitCode
 }
 
 # ---------------------------------------------------------
@@ -187,44 +259,50 @@ function Start-Wake {
     $label  = if ($Mode) { $Mode.ToUpper() } else { 'CUSTOM' }
 
     if (Test-TcpPort $target.Host $ProbePort) {
-        Write-Host "`n$($target.Host):$ProbePort is already online." -ForegroundColor Green
+        Write-Out "`n${GREEN}$($target.Host):$ProbePort is already online."
         return $true
     }
 
-    # A sleeping PC can't answer ARP, so on the LAN the packet must be broadcast
+    # On LAN use broadcast
     $destination = $target.Host
     if ($Mode -eq 'lan' -and $cfg.broadcast) { $destination = $cfg.broadcast }
 
-    Write-Host "`nSending Wake-on-$label magic packet to ${destination}:$($target.Port)..."
+    Write-Out "`nSending ${BLUE}Wake-on-$label${RESET} magic packet to ${destination}:$($target.Port)..."
     Send-MagicPacket -MacAddress $MAC -Destination $destination -DestinationPort $target.Port
 
     return Wait-TcpPort $target.Host $ProbePort -Open $true
 }
 
-function Invoke-Wake {
-    if (-not (Start-Wake -ProbePort (Get-ProbePort) -WolPortOverride $Port)) { $script:ExitCode = 1 }
-}
-
 # Wakes first, only if asked to
 function Invoke-WakeIf {
     param([int]$ProbePort)
+
     if ($doWake -and -not (Start-Wake -ProbePort $ProbePort)) {
         throw "Host did not come online. Use -NoWake to skip this check."
     }
 }
 
-# Sends Sleep packet and returns $true once $ProbePort stop answering, $false on timeout
+# Sends Wake packet and awaits a response
+function Invoke-Wake {
+    if (-not (Start-Wake -ProbePort (Get-ProbePort) -WolPortOverride $Port)) { $script:ExitCode = 1 }
+}
+
+# Sends Sleep packet and awaits a response
 function Invoke-Sleep {
     $probePort = Get-ProbePort
     $target    = Resolve-Target -PortKey 'wolPort' -PortOverride $Port
     $label     = if ($Mode) { $Mode.ToUpper() } else { 'CUSTOM' }
     $wasOnline = Test-TcpPort $target.Host $probePort
 
-    Write-Host "`nSending Sleep-on-$label magic packet to $($target.Host):$($target.Port)..."
-    Send-MagicPacket -MacAddress $MAC -Destination $target.Host -DestinationPort $target.Port -Reverse
+    # On LAN use broadcast
+    $destination = $target.Host
+    if ($Mode -eq 'lan' -and $cfg.broadcast) { $destination = $cfg.broadcast }
+
+    Write-Out "`nSending ${BLUE}Sleep-on-$label${RESET} magic packet to ${destination}:$($target.Port)..."
+    Send-MagicPacket -MacAddress $MAC -Destination $destination -DestinationPort $target.Port -Reverse
 
     if (-not $wasOnline) {
-        Write-Host "Packet sent, but $($target.Host):$probePort wasn't answering, so I can't confirm it." -ForegroundColor Yellow
+        Write-Out "${YELLOW}Packet sent, but $($target.Host):$probePort wasn't answering, so I can't confirm it."
         return
     }
 
@@ -237,20 +315,19 @@ function Invoke-Ssh {
     $target = Resolve-Target -PortKey 'sshPort' -PortOverride $Port
     Invoke-WakeIf -ProbePort $target.Port
 
-    Write-Host "`nConnecting to $SshUser@$($target.Host):$($target.Port)..."
-    ssh -p $target.Port -l $SshUser $target.Host
-    $script:ExitCode = $LASTEXITCODE
+    Write-Out "`nConnecting to $SshUser@$($target.Host):$($target.Port)..."
+    Start-Bin ssh "-p $($target.Port) -l `"$SshUser`" $Identity $ActionArgs" -TargetHost $target.Host
 }
 
 # A path starting with ':' is on the host. Prompts for any missing path.
 function Invoke-Scp {
-    $source = if ($From) { $From } else { (Read-Host "Copy from (start host paths with :)").Trim('"') }
-    $dest   = if ($To)   { $To }   else { (Read-Host "Copy to (start host paths with :)").Trim('"') }
+    $source = if ($From) { $From } else { (Read-Host "Copy from").Trim('"') }
+    $dest   = if ($To)   { $To }   else { (Read-Host "Copy to").Trim('"') }
 
     # Check the paths before spending time on a wake
     if (-not $source -or -not $dest) { throw "scp needs both -From and -To." }
     if ($source.StartsWith(':') -eq $dest.StartsWith(':')) {
-        throw "Exactly one of -From / -To must be a host path (start it with :)."
+        throw "Exactly one of -From / -To must be a host path (start it with ':')."
     }
 
     $target = Resolve-Target -PortKey 'sshPort' -PortOverride $Port
@@ -259,15 +336,12 @@ function Invoke-Scp {
     if ($source.StartsWith(':')) { $source = "$($target.Host)$source" }
     if ($dest.StartsWith(':'))   { $dest   = "$($target.Host)$dest" }
 
-    Write-Host "`nCopying $source -> $dest"
-    scp -r -P $target.Port -o "User=$SshUser" $source $dest
-    $script:ExitCode = $LASTEXITCODE
-}
+    # Double any trailing backslashes so the closing quote survives
+    $source = $source -replace '(\\+)$', '\\'
+    $dest   = $dest   -replace '(\\+)$', '\\'
 
-function Start-Mstsc {
-    param([string]$Argument)
-    $proc = Start-Process -FilePath 'mstsc' -ArgumentList $Argument -Wait -PassThru
-    $script:ExitCode = $proc.ExitCode
+    Write-Out "`nCopying $source -> $dest"
+    Start-Bin scp "-r -P $($target.Port) -o `"User=$SshUser`" $Identity $ActionArgs" -TargetHost "`"$source`" `"$dest`""
 }
 
 function Invoke-Rdp {
@@ -275,8 +349,8 @@ function Invoke-Rdp {
     Invoke-WakeIf -ProbePort $target.Port
 
     $address = "$($target.Host):$($target.Port)"
-    Write-Host "`nConnecting to $address..."
-    Start-Mstsc "/v:$address"
+    Write-Out "`nConnecting to ${BLUE}$address${RESET}..."
+    Start-Bin mstsc "/v:$address $ActionArgs"
 }
 
 # Used by srdp only: an .rdp file lets us prefill the username
@@ -294,9 +368,9 @@ function Invoke-RdpFile {
         "authentication level:i:2"
     ) | Set-Content -LiteralPath $rdpFile -Encoding Unicode
 
-    Write-Host "`nConnecting to $SshUser@$address..."
+    Write-Out "`nConnecting to ${MAGENTA}$SshUser@$address${RESET}..."
     try {
-        Start-Mstsc "`"$rdpFile`""
+        Start-Bin mstsc "`"$rdpFile`""
     } finally {
         Remove-Item -LiteralPath $rdpFile -ErrorAction SilentlyContinue
     }
@@ -305,10 +379,14 @@ function Invoke-RdpFile {
 # Runs ssh inside this console. Returns the process once the tunnel is listening,
 # or $null if the user gives up. ssh only opens the port after a successful login.
 function Start-Tunnel {
-    param([string]$SshArgs, [int]$LocalPort)
+    param([string]$SshArgs, [int]$LocalPort, [string]$TargetHost)
+
+    $procBin  = 'ssh'
+    $procArgs = "$SshArgs $TargetHost"
 
     while ($true) {
-        $proc = Start-Process -FilePath 'ssh' -ArgumentList $SshArgs -NoNewWindow -PassThru
+        Write-Debug "$procBin|$procArgs"
+        $proc = Start-Process -FilePath $procBin -ArgumentList $procArgs -NoNewWindow -PassThru
         $null = $proc.Handle   # without this, ExitCode can be empty on 5.1
         $ready = $false
         try {
@@ -322,7 +400,7 @@ function Start-Tunnel {
         }
         if ($ready -and -not $proc.HasExited) { return $proc }
 
-        Write-Host "`nSSH tunnel failed (exit code $($proc.ExitCode))." -ForegroundColor Yellow
+        Write-Out "`n${YELLOW}SSH tunnel failed (exit code $($proc.ExitCode))."
         if ((Read-Host "Try again? [Y/n]") -match '^\s*n') { return $null }
     }
 }
@@ -363,16 +441,16 @@ function Invoke-SRdp {
             if (-not $ours) {
                 throw "Local port $localPort is in use by something else. Choose another with -TunnelPort."
             }
-            Write-Host "`nReusing existing tunnel on port $localPort."
+            Write-Out "`nReusing existing tunnel on port $localPort."
         } else {
             Invoke-WakeIf -ProbePort $effSshPort
 
-            Write-Host "`nStarting SSH tunnel to $SshUser@${sshHost}:${effSshPort}..."
+            Write-Out "`nStarting SSH tunnel to $SshUser@${sshHost}:${effSshPort}..."
             $sshArgs = "-N -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 " +
-                       "-L $forward -p $effSshPort -l `"$SshUser`" $sshHost"
-            $tunnel = Start-Tunnel -SshArgs $sshArgs -LocalPort $localPort
+                       "$Identity -L $forward -p $effSshPort -l `"$SshUser`" $ActionArgs"
+            $tunnel = Start-Tunnel -SshArgs $sshArgs -LocalPort $localPort -TargetHost $sshHost
             if (-not $tunnel) { throw "Cancelled: no SSH tunnel." }
-            Write-Host "`nTunnel is up." -ForegroundColor Green
+            Write-Out "`n${GREEN}Tunnel is up."
         }
 
         Invoke-RdpFile -TargetHost $rdpHost -TargetPort $localPort
@@ -383,18 +461,21 @@ function Invoke-SRdp {
 }
 
 function Invoke-Status {
-    $ESC = [char]27
-    $GREEN = 92; $RED = 91; $h = [ordered]@{}
+    $h = [ordered]@{}
 
-    foreach ($name in 'sshPort', 'rdpPort') {
-        $target = Resolve-Target -PortKey $name
-        $up = Test-TcpPort $target.Host $target.Port
-
-        $state = if ($up) { "${GREEN}mONLINE" } else { "${RED}mOFFLINE" }
-        $h["$($target.Host):$($target.Port)"] = "$ESC[1;$state$ESC[0m"
+    if ($isGCloud) {
+        $h['Cloud Shell'] = "${BOLD}$((Get-GCloudEnvironment).state)${RESET}"
+    } else {
+        foreach ($name in 'sshPort', 'rdpPort') {
+            $target = Resolve-Target -PortKey $name
+            $up = Test-TcpPort $target.Host $target.Port
+    
+            $state = if ($up) { "${GREEN}ONLINE" } else { "${RED}OFFLINE" }
+            $h["$($target.Host):$($target.Port)"] = "${BOLD}$state${RESET}"
+        }
     }
 
-    [pscustomobject]$h | Format-List | Out-Host
+    [pscustomobject]$h | Format-List | Write-Out
 }
 
 # ---------------------------------------------------------
@@ -405,13 +486,42 @@ $item = Get-Item -LiteralPath $PSCommandPath
 $script:File = if ($item.LinkTarget) { $item.ResolveLinkTarget($true) } else { $item }
 $script:Root = Split-Path -Parent $script:File.FullName
 
+. (Join-Path $script:Root <# .ANSI #> 'debian-ansi.ps1')
+. (Join-Path $script:Root <# .HELP #> 'debian-help.ps1')
+
+$completer = $MyInvocation.MyCommand.Parameters['Action'].Attributes |
+    Where-Object { $_ -is [System.Management.Automation.ArgumentCompleterAttribute] }
+
+# An empty word matches everything, so this returns the whole list
+$valid = & $completer.ScriptBlock
+
+if ($Action -and $Action -notin $valid) {
+    Write-Out "${RED}Unknown action '$Action'.`n"
+    Show-Help
+    exit 1
+}
+
 if ($Action -eq 'help') {
-    . (Join-Path $script:Root <# .HELP #> 'debian-help.ps1')
     Show-Help
     exit 0
 }
 
-try {
+try {    
+    # "scp -wan source dest": the paths landed one slot early, so shift them
+    if ($Mode -notin '', 'lan', 'wan') {
+        if ($Action -ne 'scp') { throw "Mode must be lan or wan, not '$Mode'." }
+        if ($From -and $To) { throw "Too many paths for scp." }
+        if ($To) { $From = $Mode }
+        else     { $From, $To = $Mode, $From }
+        $Mode = ''
+    }
+
+    if (($Lan -and $Wan) -or ($Lan -and $Mode -eq 'wan') -or ($Wan -and $Mode -eq 'lan')) {
+        throw "Choose either LAN or WAN, not both."
+    }
+    if ($Lan) { $Mode = 'lan' }
+    if ($Wan) { $Mode = 'wan' }
+
     if (-not $Config) { $Config = Join-Path $script:Root 'config.json' }
     $cfg = Get-Config -Path $Config
 
@@ -426,18 +536,19 @@ try {
             elseif ($noWakeAt -gt $wakeAt) { -not $NoWake }
               else                         { [bool]$cfg.wake }
 
-    $SshUser = Get-Setting $SshUser $cfg.user 'user'
     if (-not $PSBoundParameters.ContainsKey('MaxWait')) {
         $MaxWait = if ($cfg.maxWait) { $cfg.maxWait } else { 90 }
     }
 
-    if (($Lan -and $Wan) -or ($Lan -and $Mode -eq 'wan') -or ($Wan -and $Mode -eq 'lan')) {
-        throw "Choose either LAN or WAN, not both."
+    $SshUser = Get-Setting $SshUser $cfg.user 'user'
+    $SshKey = if ($SshKey) { $SshKey } else { $cfg.key }
+    $Identity = if (-not $SshKey) { '' } else {
+        if (-not (Test-Path -LiteralPath $SshKey)) {
+            throw "SSH key file not found: $SshKey"
+        }
+        "-i `"$SshKey`""
     }
-    if ($Lan) { $Mode = 'lan' }
-    if ($Wan) { $Mode = 'wan' }
 
-    # TODO: replace options with an object
     if (-not $Action) {
         $menu = [ordered]@{
             wake   = 'Wake-on-LAN/WAN'
@@ -445,7 +556,7 @@ try {
             ssh    = "SSH ($SshUser)"
             scp    = "SCP ($SshUser)"
             rdp    = 'RDP (direct)'
-            srdp   = 'RDP over SSH tunnel (WAN)'
+            srdp   = 'RDP (tunnel)'
             status = 'Status'
         }
         $key    = Read-Choice -Prompt "Select action:" -Options @($menu.Values)
@@ -460,33 +571,37 @@ try {
         $Mode = if ($key -eq '1') { 'lan' } else { 'wan' }
     }
 
-    # On the LAN there is nothing to tunnel through
-    if ($Action -eq 'srdp') {
-        if ($Mode -eq 'lan') { $Action = 'rdp' } else { $Mode = 'wan' }
+    $section    = if ($Mode -eq 'wan') { 'public' } else { 'local' }
+    $targetName = if ($HostName) { $HostName } else { $cfg.$section.host }
+    $isGCloud   = Test-GCloudShell $targetName
+    
+    if ($isGCloud) {
+        if ($Action -in 'sleep', 'rdp') { throw "'$Action' doesn't work with Cloud Shell." }
+        $doWake = $false
+        if ($Action -ne 'status') { Connect-GCloudShell }
+    } elseif ($Action -eq 'srdp') {
+        # On the LAN there is nothing to tunnel through
+        if ($Mode -eq 'lan') { $Action = 'rdp' }
+        else { $Mode = 'wan'; $section = 'public' }
     }
 
     # The MAC is only needed when a magic packet can be sent
-    if ($Action -in 'wake', 'sleep' -or ($doWake -and $Action -ne 'status')) {
+    if (-not $isGCloud -and ($Action -in 'wake', 'sleep' -or ($doWake -and $Action -ne 'status'))) {
         $MAC = Get-Setting $MAC $cfg.mac 'mac'
     }
 
-    # SSH port used as the readiness check
-    $section = if ($Mode -eq 'wan') { 'public' } else { 'local' }
-
     if ($PSBoundParameters.ContainsKey('Debug')) {
         $h = [ordered]@{}
-         foreach ($name in
-            'Action', 'Mode', 'doWake', 'HostName', 'Port',
-			'SshUser', 'SshPort', 'TunnelPort', 'MAC', 'MaxWait'
+        foreach ($name in
+            'Action', 'Mode', 'doWake', 'HostName', 'Port', 'MaxWait',
+            'SshUser', 'SshKey', 'SshPort', 'TunnelPort', 'MAC', 'ActionArgs'
         ) { $h[$name] = Get-Variable -Name $name -ValueOnly }
-        [pscustomobject]$h | Format-Table -AutoSize -Wrap | Out-Host
+        [pscustomobject]$h | Format-List | Out-Host
     }
 
-    $fn = Get-Item Function:Invoke-${Action} -ErrorAction SilentlyContinue
-    if ($fn -and $fn.ScriptBlock.File -eq $PSCommandPath) { & $fn }
-    else { throw "Invoke-${Action} action is not yet defined!" }
+    & "Invoke-$Action"
 } catch {
-    Write-Host "`nERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Out "`n${RED}ERROR: $($_.Exception.Message)"
     $script:ExitCode = 1
 }
 

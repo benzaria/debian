@@ -96,6 +96,10 @@
     ./debian.ps1 status wan
     Checks whether the configured WAN SSH and RDP ports are reachable without waking the host.
 
+.EXAMPLE
+    ./debian.ps1 ssh -h gcloud-shell
+    Opens an SSH to gcloud-shell. Sign in once with `gcloud auth login`, then use `gcloud-shell` as the host:
+
 .NOTES
     Requirements : OpenSSH client (ssh, scp), Remote Desktop (mstsc), and a valid config.json.
     Optional     : Add a loopback entry named 'debian-tunnel' in the hosts file to use it for srdp.

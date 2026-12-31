@@ -30,7 +30,7 @@ function Build-Script {
     param([string]$Source, [string]$Destination)
 
     $code = Get-Content -LiteralPath $Source -Raw -Encoding UTF8
-    foreach ($tag in 'MAN', 'HELP') {
+    foreach ($tag in 'MAN', 'HELP', 'ANSI') {
         $found = [regex]::Matches($code, "(?m)^.*#[ \t]*\.$tag\b[ \t]*(?:#>)?[ \t]*(?<q>['`"]?)(?<file>[^\s'`"#()]+)\k<q>[ \t]*(?:#>)?[ \t)]*(?=\r?$)")
         if ($found.Count -ne 1) { throw "Expected one '# .$tag <file>' line in $Source, found $($found.Count)." }
 
