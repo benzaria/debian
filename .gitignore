@@ -6,4 +6,5 @@ __*
 *config.json
 
 dist/
+test/
 deprecated/

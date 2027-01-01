@@ -32,5 +32,6 @@ Options:
   -TunnelPort <port>     Local port for the srdp SSH tunnel
   -c, -Config <path>     Config JSON (default: config.json beside the script)
   -Debug                 Show debug outputs
+  -Verbose               Show verbose outputs
 "@
 }

@@ -42,7 +42,7 @@ param(
 
     [ValidateRange(1, 65535)]
     [int]$TunnelPort,
-    
+
     [switch]$Lan,       # set mode as lan
     [switch]$Wan,       # set mode as wan
     [switch]$Wake,      # wake before connecting
@@ -53,10 +53,17 @@ param(
 
     [Alias('args')]
     [string]$ActionArgs = ''
+
+    # [switch]$Verbose,
+    # [switch]$Debug
 )
 
 $ErrorActionPreference = 'Stop'
 $script:ExitCode = 0
+
+$Verbose = $PSBoundParameters.ContainsKey('Verbose')
+$Debug = $PSBoundParameters.ContainsKey('Debug')
+$DebugPreference = 'Continue'
 
 # ---------------------------------------------------------
 # Helpers
@@ -64,11 +71,8 @@ $script:ExitCode = 0
 function Get-Config {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { throw "Config file not found: $Path" }
-    try {
-        return Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    } catch {
-        throw "Config file is not valid JSON: $Path`n$_"
-    }
+    try   { return Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+    catch { throw "Config file is not valid JSON: $Path`n$_" }
 }
 
 # Returns the override if given, otherwise the config value; fails if both are empty
@@ -87,9 +91,6 @@ function Read-Choice {
     foreach ($i in $validKeys) { Write-Out "  [${GREEN}${BOLD}$i${RESET}] $($Options[$i-1])" }
     Write-Out "`nPress a number (or ${BRED}${BOLD}Esc${RESET} to cancel): " -nl
 
-    $bottom = [Console]::CursorTop
-    $top    = [Math]::Max(0, $bottom - ($Options.Count + 2))
-
     $oldCtrlC = [Console]::TreatControlCAsInput
     try {
         [Console]::TreatControlCAsInput = $true
@@ -103,13 +104,8 @@ function Read-Choice {
         [Console]::TreatControlCAsInput = $oldCtrlC
     }
 
-    # Wipe the menu
-    $blank = ' ' * ([Console]::BufferWidth - 1)
-    foreach ($row in $top..$bottom) {
-        [Console]::SetCursorPosition(0, $row)
-        [Console]::Write($blank)
-    }
-    [Console]::SetCursorPosition(0, $top)
+    $lines = 2 + $Options.Count
+    if (-not $Verbose) { Write-Out -nl "$ESC[${lines}F$ESC[J" }
 
     if ($cancel) { exit 130 }
     return $key
@@ -148,13 +144,13 @@ function Test-TcpPort {
 function Wait-TcpPort {
     param([string]$TargetHost, [int]$TargetPort, [bool]$Open, [int]$Times = 1)
 
-    Write-Out "Waiting for ${TargetHost}:$TargetPort (max ${MaxWait}s)..."
+    Write-Out "Waiting for ${TargetHost}:$TargetPort (max ${MaxWait}s)..." -nl
     $timer = [System.Diagnostics.Stopwatch]::StartNew(); $hits = 0
     while ($timer.Elapsed.TotalSeconds -lt $MaxWait) {
         if ((Test-TcpPort $TargetHost $TargetPort) -eq $Open) { $hits++ } else { $hits = 0 }
         if ($hits -ge $Times) {
             $state = if ($Open) { 'ONLINE' } else { 'OFFLINE' }
-            Write-Out "`n${GREEN}$TargetHost is $state! (after $([int]$timer.Elapsed.TotalSeconds)s)"
+            Write-Out "done`n${GREEN}$TargetHost is $state! (after $([int]$timer.Elapsed.TotalSeconds)s)"
             return $true
         }
         Write-Out '.' -nl
@@ -162,44 +158,105 @@ function Wait-TcpPort {
     }
 
     $state = if ($Open) { 'offline' } else { 'online' }
-    Write-Out "`n${YELLOW}Timed out! $TargetHost is still $state."
+    Write-Out "done`n${YELLOW}Timed out! $TargetHost is still $state."
     return $false
 }
 
-$script:GCloud = if ($env:OS -eq 'Windows_NT') { 'gcloud.cmd' } else { 'gcloud' }
+$script:GCloudCmd = if ($env:OS -eq 'Windows_NT') { 'gcloud.ps1' } else { 'gcloud' }
+$script:GShellCmd = -join @(
+    'echo "ENV_INFO'
+    '|$(whoami)'
+    '|$(curl -s4 ifconfig.me || hostname -I | awk ''{print $1}'')'
+    '|6000"' #! Hardcoded external port for cloud-shell
+             #! If ever failed switch to Get-GCloudStatus
+)
 
 function Test-GCloudShell {
     param([string]$TargetHost)
     return ($TargetHost -eq 'gcloud-shell')
 }
+
 function Get-GCloudEnvironment {
-    $token = & $script:GCloud auth print-access-token
+    $captured = [System.Collections.Generic.List[string]]::new(); $lines = 0
+
+    & $script:GCloudCmd cloud-shell ssh `
+        --authorize-session --quiet `
+        --ssh-flag="-n" --ssh-flag="-T" `
+        --command=$script:GShellCmd 2>&1 | ForEach-Object {
+            $line = "$_"; $lines++
+            $captured.Add($line)
+            Write-Out $line
+        }
+
+    # Clear the printed tunnel / output lines
+    if ($lines -gt 0 -and -not $Verbose) { Write-Out "$ESC[${lines}F$ESC[24G$ESC[Jdone" }
+    if ($LASTEXITCODE -ne 0) { throw "Could not start Cloud Shell (exit code $LASTEXITCODE)." }
+
+    # Extract only the tagged payload line (ignores tunnel noise)
+    $envLine = $captured | Where-Object { $_ -match '^ENV_INFO\|' } | Select-Object -Last 1
+    if (-not $envLine) { throw "Could not parse environment info from Cloud Shell output." }
+
+    #! Uncomment if hardcoded port ever failed
+    # return Get-GCloudStatus
+
+    $parts = $envLine -split '\|'
+    [PSCustomObject]@{
+        sshUsername = $parts[1]
+        sshHost     = $parts[2]
+        sshPort     = [int]$parts[3]
+        state       = "RUNNING"
+    }
+}
+
+function Get-GCloudStatus {
+    #.OUTPUTS [PSCustomObject]@{sshUsername, sshHost, sshPort, state}
+    $token = & $script:GCloudCmd auth print-access-token
     if ($LASTEXITCODE -ne 0) { throw "gcloud isn't logged in. Run 'gcloud auth login'." }
-    Invoke-RestMethod -Uri 'https://cloudshell.googleapis.com/v1/users/me/environments/default' -Headers @{ Authorization = "Bearer $token" }
+    Invoke-RestMethod -Uri 'https://cloudshell.googleapis.com/v1/users/me/environments/default' `
+                      -Headers @{ Authorization = "Bearer $token" }
+}
+
+# True only if the machine at that address has the expected host key and accepts our key
+function Test-GCloudLogin {
+    param($Shell, [string]$KnownHosts, [string]$Key, [string]$HostKeyCheck)
+    Write-Debug "'Test-GCloudLogin', $Shell, $KnownHosts, $Key, $HostKeyCheck"
+
+    $ErrorActionPreference = 'Continue'   # 5.1 would throw on redirected ssh errors
+    ssh -i $Key -p $Shell.sshPort -l $Shell.sshUsername -n -T `
+        -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes `
+        -o "StrictHostKeyChecking=$HostKeyCheck" -o "UserKnownHostsFile=$KnownHosts" `
+        $Shell.sshHost $script:GShellCmd | Write-Verbose
+
+    return $LASTEXITCODE -eq 0
 }
 
 # Starts Cloud Shell, then points the normal ssh/scp code at it
 function Connect-GCloudShell {
     $cacheFile  = Join-Path ([IO.Path]::GetTempPath()) 'gcloud-shell.json'
     $knownHosts = Join-Path $HOME '.ssh/gcloud_known_hosts'
+    $key = if ($script:PSBoundParameters.ContainsKey('SshKey')) { $script:SshKey }
+         else { Join-Path $HOME '.ssh/google_compute_engine' }
+
     $shell = $null
 
-    # Fast path: reuse the last address if it still answers
-    if (Test-Path -LiteralPath $cacheFile) {
+    # Fast path: same host key as before, and our SSH key still works
+    if ((Test-Path -LiteralPath $cacheFile) -and (Test-Path -LiteralPath $knownHosts) -and (Test-Path -LiteralPath $key)) {
         try { $shell = Get-Content -LiteralPath $cacheFile -Raw | ConvertFrom-Json } catch { }
-        if ($shell -and -not (Test-TcpPort $shell.sshHost $shell.sshPort)) { $shell = $null }
+        if ($shell -and -not (Test-GCloudLogin $shell $knownHosts $key 'yes')) { $shell = $null }
     }
 
     if (-not $shell) {
+        Remove-Item -LiteralPath $cacheFile, $knownHosts -ErrorAction SilentlyContinue
+
         Write-Out "`nStarting Cloud Shell..."
-        & $script:GCloud cloud-shell ssh --authorize-session --command=true
-        if ($LASTEXITCODE -ne 0) { throw "Could not start Cloud Shell (exit code $LASTEXITCODE)." }
-
         $shell = Get-GCloudEnvironment
-        if ($shell.state -ne 'RUNNING') { throw "Cloud Shell is $($shell.state), not RUNNING." }
 
-        # New address: forget the old host key
-        Remove-Item -LiteralPath $knownHosts -ErrorAction SilentlyContinue
+        #? Redundent check kept for compatibility with Get-GCloudStatus
+        if ($shell.state -ne 'RUNNING') { throw "Cloud Shell is $($shell.state), not RUNNING." }
+        if (-not (Test-Path -LiteralPath $key)) { throw "SSH key not found: $key" }
+
+        # Save the new host key, then cache the address only if the login works
+        if (-not (Test-GCloudLogin $shell $knownHosts $key 'accept-new')) { throw "Cloud Shell started, but SSH login failed." }
         $shell | Select-Object sshHost, sshPort, sshUsername | ConvertTo-Json | Set-Content -LiteralPath $cacheFile
     }
 
@@ -209,10 +266,7 @@ function Connect-GCloudShell {
         if ($script:cfg.$name) { $script:cfg.$name | Add-Member -NotePropertyName sshPort -NotePropertyValue $shell.sshPort -Force }
     }
     if (-not $script:PSBoundParameters.ContainsKey('SshUser')) { $script:SshUser = $shell.sshUsername }
-
-    $key = if ($script:PSBoundParameters.ContainsKey('SshKey')) { $script:SshKey } else { Join-Path $HOME '.ssh/google_compute_engine' }
-    if (-not (Test-Path -LiteralPath $key)) { throw "SSH key not found: $key" }
-    $script:Identity = "-i `"$key`" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/gcloud_known_hosts"
+    $script:Identity = "-i `"$key`" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o `"UserKnownHostsFile=$knownHosts`""
 }
 
 function Start-Bin {
@@ -227,6 +281,7 @@ function Start-Bin {
 
     Write-Debug "$procBin|$procArgs"
     $proc = Start-Process -FilePath $procBin -ArgumentList $procArgs -NoNewWindow -Wait -PassThru
+    $null = $proc.Handle   # without this, ExitCode can be empty on 5.1
     $script:ExitCode = $proc.ExitCode
 }
 
@@ -267,8 +322,9 @@ function Start-Wake {
     $destination = $target.Host
     if ($Mode -eq 'lan' -and $cfg.broadcast) { $destination = $cfg.broadcast }
 
-    Write-Out "`nSending ${BLUE}Wake-on-$label${RESET} magic packet to ${destination}:$($target.Port)..."
+    Write-Out "`nSending ${BLUE}Wake-on-$label${RESET} magic packet to ${destination}:$($target.Port)..." -nl
     Send-MagicPacket -MacAddress $MAC -Destination $destination -DestinationPort $target.Port
+    Write-Out 'done'
 
     return Wait-TcpPort $target.Host $ProbePort -Open $true
 }
@@ -284,6 +340,28 @@ function Invoke-WakeIf {
 
 # Sends Wake packet and awaits a response
 function Invoke-Wake {
+    if ($isGCloud) {
+        Write-Out "`nSending start request to ${BLUE}Google Cloud Shell${RESET}..." -nl
+
+        $job = Start-Job -ArgumentList $script:GCloudCmd, $script:GShellCmd -ScriptBlock {
+            param($GCloudCmd, $GShellCmd)
+            & $GCloudCmd cloud-shell ssh `
+                --authorize-session --quiet `
+                --ssh-flag="-n" --ssh-flag="-T" `
+                --command=$GShellCmd *>$null
+        }
+
+        try {
+            $null = Wait-Job -Job $job -Timeout 10
+            Stop-Job -Job $job -ErrorAction SilentlyContinue
+        } finally {
+            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+        }
+
+        Write-Out "done`n${GREEN}Cloud Shell start request sent (VM will keep booting in the background)."
+        return
+    }
+
     if (-not (Start-Wake -ProbePort (Get-ProbePort) -WolPortOverride $Port)) { $script:ExitCode = 1 }
 }
 
@@ -298,8 +376,9 @@ function Invoke-Sleep {
     $destination = $target.Host
     if ($Mode -eq 'lan' -and $cfg.broadcast) { $destination = $cfg.broadcast }
 
-    Write-Out "`nSending ${BLUE}Sleep-on-$label${RESET} magic packet to ${destination}:$($target.Port)..."
+    Write-Out "`nSending ${BLUE}Sleep-on-$label${RESET} magic packet to ${destination}:$($target.Port)..." -nl
     Send-MagicPacket -MacAddress $MAC -Destination $destination -DestinationPort $target.Port -Reverse
+    Write-Out 'done'
 
     if (-not $wasOnline) {
         Write-Out "${YELLOW}Packet sent, but $($target.Host):$probePort wasn't answering, so I can't confirm it."
@@ -376,45 +455,17 @@ function Invoke-RdpFile {
     }
 }
 
-# Runs ssh inside this console. Returns the process once the tunnel is listening,
-# or $null if the user gives up. ssh only opens the port after a successful login.
+# Ensures an SSH tunnel is listening for RDP (reuses an existing matching one or starts a new one).
+# Returns @{ Host; Port; Process } where Process is $null if an existing tunnel was reused.
 function Start-Tunnel {
-    param([string]$SshArgs, [int]$LocalPort, [string]$TargetHost)
-
-    $procBin  = 'ssh'
-    $procArgs = "$SshArgs $TargetHost"
-
-    while ($true) {
-        Write-Debug "$procBin|$procArgs"
-        $proc = Start-Process -FilePath $procBin -ArgumentList $procArgs -NoNewWindow -PassThru
-        $null = $proc.Handle   # without this, ExitCode can be empty on 5.1
-        $ready = $false
-        try {
-            while (-not $proc.HasExited -and -not $ready) {
-                Start-Sleep -Milliseconds 500
-                $ready = [bool](Get-NetTCPConnection -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue)
-            }
-        } finally {
-            # Also runs on Ctrl+C
-            if (-not $ready -and -not $proc.HasExited) { $proc.Kill() }
-        }
-        if ($ready -and -not $proc.HasExited) { return $proc }
-
-        Write-Out "`n${YELLOW}SSH tunnel failed (exit code $($proc.ExitCode))."
-        if ((Read-Host "Try again? [Y/n]") -match '^\s*n') { return $null }
-    }
-}
-
-# Only reached in WAN mode (LAN srdp is redirected to rdp)
-function Invoke-SRdp {
     $sshHost    = Get-Setting $HostName   $cfg.public.host       'public.host'
     $effSshPort = Get-Setting $SshPort    $cfg.public.sshPort    'public.sshPort'
     $localPort  = Get-Setting $TunnelPort $cfg.public.tunnelPort 'public.tunnelPort'
     $remotePort = Get-Setting $Port       $cfg.local.rdpPort     'local.rdpPort'
 
     # Optional hosts-file alias, only if it points to a loopback address
-    $rdpHost = 'localhost'
-    $bindIp  = '127.0.0.1'
+    $rdpHost   = 'localhost'
+    $bindIp    = '127.0.0.1'
     $hostsPath = "$env:SystemRoot\System32\drivers\etc\hosts"
     foreach ($line in (Get-Content -LiteralPath $hostsPath -ErrorAction SilentlyContinue)) {
         if ($line -match '^\s*(127\.\d+\.\d+\.\d+)\s+([^#]*\s)?debian-tunnel(\s|#|$)') {
@@ -424,39 +475,77 @@ function Invoke-SRdp {
         }
     }
 
-    $tunnel   = $null
     $forward  = "${bindIp}:${localPort}:localhost:${remotePort}"
     $listener = Get-NetTCPConnection -LocalPort $localPort -State Listen -ErrorAction SilentlyContinue
 
-    try {
-        if ($listener) {
-            # Reuse only if it is an ssh process with this exact forward and target
-            $ours = $listener | ForEach-Object {
-                Get-CimInstance Win32_Process -Filter "ProcessId = $($_.OwningProcess)"
-            } | Where-Object {
-                $_.Name -eq 'ssh.exe' -and
-                $_.CommandLine -like "*$forward*" -and
-                $_.CommandLine -like "*$sshHost*"
-            }
-            if (-not $ours) {
-                throw "Local port $localPort is in use by something else. Choose another with -TunnelPort."
-            }
-            Write-Out "`nReusing existing tunnel on port $localPort."
-        } else {
-            Invoke-WakeIf -ProbePort $effSshPort
-
-            Write-Out "`nStarting SSH tunnel to $SshUser@${sshHost}:${effSshPort}..."
-            $sshArgs = "-N -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 " +
-                       "$Identity -L $forward -p $effSshPort -l `"$SshUser`" $ActionArgs"
-            $tunnel = Start-Tunnel -SshArgs $sshArgs -LocalPort $localPort -TargetHost $sshHost
-            if (-not $tunnel) { throw "Cancelled: no SSH tunnel." }
-            Write-Out "`n${GREEN}Tunnel is up."
+    if ($listener) {
+        # Reuse only if it is an ssh process with this exact forward and target
+        $ours = $listener | ForEach-Object {
+            Get-CimInstance Win32_Process -Filter "ProcessId = $($_.OwningProcess)"
+        } | Where-Object {
+            $_.Name -eq 'ssh.exe' -and
+            $_.CommandLine -like "*$forward*" -and
+            $_.CommandLine -like "*$sshHost*"
+        }
+        if (-not $ours) {
+            throw "Local port $localPort is in use by something else. Choose another with -TunnelPort."
         }
 
-        Invoke-RdpFile -TargetHost $rdpHost -TargetPort $localPort
+        Write-Out "`nReusing existing tunnel on port $localPort."
+        return [pscustomobject]@{
+            Host    = $rdpHost
+            Port    = $localPort
+            Process = $null
+        }
+    }
+
+    Invoke-WakeIf -ProbePort $effSshPort
+
+    $procBin  = 'ssh'
+    $procArgs = "-N -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 " +
+                "$Identity -L $forward -p $effSshPort -l `"$SshUser`" $ActionArgs $sshHost"
+
+    Write-Debug "$procBin|$procArgs"
+
+    while ($true) {
+        Write-Out "`nStarting SSH tunnel to $SshUser@${sshHost}:${effSshPort}..." -nl
+        $proc = Start-Process -FilePath $procBin -ArgumentList $procArgs -NoNewWindow -PassThru
+        $null = $proc.Handle   # without this, ExitCode can be empty on 5.1
+        $ready = $false
+        try {
+            while (-not $proc.HasExited -and -not $ready) {
+                Start-Sleep -Milliseconds 500
+                $ready = [bool](Get-NetTCPConnection -LocalPort $localPort -State Listen -ErrorAction SilentlyContinue)
+            }
+        } finally {
+            # Also runs on Ctrl+C
+            if (-not $ready -and -not $proc.HasExited) { $proc.Kill() }
+        }
+
+        if ($ready -and -not $proc.HasExited) {
+            Write-Out "done`n${GREEN}Tunnel is up."
+            return [pscustomobject]@{
+                Host    = $rdpHost
+                Port    = $localPort
+                Process = $proc
+            }
+        }
+
+        Write-Out "`n${YELLOW}SSH tunnel failed (exit code $($proc.ExitCode))."
+        if ((Read-Host "Try again? [Y/n]") -match '^\s*n') { throw "Cancelled: no SSH tunnel." }
+    }
+}
+
+# Only reached in WAN mode (LAN srdp is redirected to rdp)
+function Invoke-SRdp {
+    $tunnel = Start-Tunnel
+    try {
+        Invoke-RdpFile -TargetHost $tunnel.Host -TargetPort $tunnel.Port
     } finally {
         # Close only a tunnel that this run started
-        if ($tunnel -and -not $tunnel.HasExited) { Stop-Process -Id $tunnel.Id }
+        if ($tunnel.Process -and -not $tunnel.Process.HasExited) {
+            Stop-Process -Id $tunnel.Process.Id
+        }
     }
 }
 
@@ -464,12 +553,12 @@ function Invoke-Status {
     $h = [ordered]@{}
 
     if ($isGCloud) {
-        $h['Cloud Shell'] = "${BOLD}$((Get-GCloudEnvironment).state)${RESET}"
+        $h['Cloud Shell'] = "${BOLD}$((Get-GCloudStatus).state)${RESET}"
     } else {
         foreach ($name in 'sshPort', 'rdpPort') {
             $target = Resolve-Target -PortKey $name
             $up = Test-TcpPort $target.Host $target.Port
-    
+
             $state = if ($up) { "${GREEN}ONLINE" } else { "${RED}OFFLINE" }
             $h["$($target.Host):$($target.Port)"] = "${BOLD}$state${RESET}"
         }
@@ -506,7 +595,7 @@ if ($Action -eq 'help') {
     exit 0
 }
 
-try {    
+try {
     # "scp -wan source dest": the paths landed one slot early, so shift them
     if ($Mode -notin '', 'lan', 'wan') {
         if ($Action -ne 'scp') { throw "Mode must be lan or wan, not '$Mode'." }
@@ -543,9 +632,7 @@ try {
     $SshUser = Get-Setting $SshUser $cfg.user 'user'
     $SshKey = if ($SshKey) { $SshKey } else { $cfg.key }
     $Identity = if (-not $SshKey) { '' } else {
-        if (-not (Test-Path -LiteralPath $SshKey)) {
-            throw "SSH key file not found: $SshKey"
-        }
+        if (-not (Test-Path -LiteralPath $SshKey)) { throw "SSH key file not found: $SshKey" }
         "-i `"$SshKey`""
     }
 
@@ -574,11 +661,11 @@ try {
     $section    = if ($Mode -eq 'wan') { 'public' } else { 'local' }
     $targetName = if ($HostName) { $HostName } else { $cfg.$section.host }
     $isGCloud   = Test-GCloudShell $targetName
-    
+
     if ($isGCloud) {
         if ($Action -in 'sleep', 'rdp') { throw "'$Action' doesn't work with Cloud Shell." }
         $doWake = $false
-        if ($Action -ne 'status') { Connect-GCloudShell }
+        if ($Action -notin 'status', 'wake') { Connect-GCloudShell }
     } elseif ($Action -eq 'srdp') {
         # On the LAN there is nothing to tunnel through
         if ($Mode -eq 'lan') { $Action = 'rdp' }
@@ -590,7 +677,7 @@ try {
         $MAC = Get-Setting $MAC $cfg.mac 'mac'
     }
 
-    if ($PSBoundParameters.ContainsKey('Debug')) {
+    if ($Debug) {
         $h = [ordered]@{}
         foreach ($name in
             'Action', 'Mode', 'doWake', 'HostName', 'Port', 'MaxWait',
@@ -602,6 +689,23 @@ try {
     & "Invoke-$Action"
 } catch {
     Write-Out "`n${RED}ERROR: $($_.Exception.Message)"
+    Write-Verbose "`n$($_.ErrorDetails)"
+
+    Write-Debug @"
+`n--- Exception Details ---
+Type:          $($_.Exception.GetType().FullName)
+Message:       $($_.Exception.Message)
+Inner:         $($_.Exception.InnerException.Message)
+ErrorId:       $($_.FullyQualifiedErrorId)
+Category:      $($_.CategoryInfo)
+
+--- Location ---
+$($_.InvocationInfo.PositionMessage)
+
+--- Script Stack Trace ---
+$($_.ScriptStackTrace)
+"@
+
     $script:ExitCode = 1
 }
 
