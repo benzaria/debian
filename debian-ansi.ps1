@@ -6,7 +6,7 @@ $BOLD = "$ESC[1m"
 $ITALIC = "$ESC[3m"
 $UNDER = "$ESC[4m"
 $BLINK = "$ESC[5m"
-$GREY = "$ESC[90m"
+$GRAY = "$ESC[90m"
 
 $RED = "$ESC[31m"
 $GREEN = "$ESC[32m"
@@ -71,3 +71,16 @@ function Write-Out {
         }
     }
 }
+
+function Write-Debug {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, ValueFromPipeline, Position = 0)]
+        [string]$Message
+    )
+    process {
+        $caller = (Get-PSCallStack)[1].FunctionName
+        Microsoft.PowerShell.Utility\Write-Debug "[$caller] $Message"
+    }
+}
+
