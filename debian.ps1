@@ -140,6 +140,44 @@ function Write-Connection {
     Write-Out "`nConnecting to $(Build-Connection $HostName $Port $User)..."
 }
 
+# True if the address is on a subnet that one of our network adapters is on
+function Test-LocalSubnet {
+    param([System.Net.IPAddress]$Address)
+    $target = $Address.GetAddressBytes()
+
+    foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($nic.OperationalStatus -ne 'Up') { continue }
+        foreach ($entry in $nic.GetIPProperties().UnicastAddresses) {
+            if ($entry.Address.AddressFamily -ne 'InterNetwork') { continue }
+            $own  = $entry.Address.GetAddressBytes()
+            $mask = $entry.IPv4Mask.GetAddressBytes()
+            if ($mask[0] -eq 0) { continue }
+
+            $same = $true
+            foreach ($i in 0..3) {
+                if (($own[$i] -band $mask[$i]) -ne ($target[$i] -band $mask[$i])) { $same = $false; break }
+            }
+            if ($same) { return $true }
+        }
+    }
+    return $false
+}
+
+# 'lan' or 'wan' from the address, or '' if it can't be resolved
+function Get-HostMode {
+    param([string]$TargetHost)
+
+    try {
+        $ip = [System.Net.Dns]::GetHostAddresses($TargetHost) |
+            Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1
+    } catch { return '' }
+    if (-not $ip) { return '' }
+
+    $private = "$ip" -match '^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)'
+
+    if ($private -or (Test-LocalSubnet $ip)) { 'lan' } else { 'wan' }
+}
+
 function Test-Ping {
     param([string]$TargetHost, [int]$Timeout = 1000)
 
@@ -190,13 +228,7 @@ function Wait-TcpPort {
 }
 
 $script:GCloudCmd = if ($env:OS -eq 'Windows_NT') { 'gcloud.ps1' } else { 'gcloud' }
-$script:GShellCmd = -join @(
-    'echo "ENV_INFO'
-    '|$(whoami)'
-    '|$(curl -s4 ifconfig.me || hostname -I | awk ''{print $1}'')'
-    '|6000"' #! Hardcoded external port for cloud-shell
-             #! If ever failed switch to Get-GCloudStatus
-)
+$script:GShellCmd = 'true'
 
 function Test-GCloudShell {
     param([string]$TargetHost)
@@ -217,44 +249,28 @@ function Test-GCloudLogin {
     return $LASTEXITCODE -eq 0
 }
 
-function Get-GCloudEnvironment {
-    $captured = [System.Collections.Generic.List[string]]::new(); $lines = 0
+function Invoke-GCloudApi {
+    param([string]$Suffix = '', [string]$Method = 'Get')
 
-    & $script:GCloudCmd cloud-shell ssh `
-        --authorize-session --quiet `
-        --ssh-flag="-n" --ssh-flag="-T" `
-        --command=$script:GShellCmd 2>&1 | ForEach-Object {
-            $line = "$_"; $lines++
-            $captured.Add($line)
-            Write-Out $line
-        }
-
-    # Clear the printed tunnel / output lines
-    if ($lines -gt 0 -and -not $Verbose) { Write-Out "$ESC[${lines}F$ESC[24G$ESC[Jdone" }
-    if ($LASTEXITCODE -ne 0) { throw "Could not start Cloud Shell (exit code $LASTEXITCODE)." }
-
-    # Extract only the tagged payload line (ignores tunnel noise)
-    $envLine = $captured | Where-Object { $_ -match '^ENV_INFO\|' } | Select-Object -Last 1
-    if (-not $envLine) { throw "Could not parse environment info from Cloud Shell output." }
-
-    #! Uncomment if hardcoded port ever failed
-    # return Get-GCloudStatus
-
-    $parts = $envLine -split '\|'
-    [PSCustomObject]@{
-        sshUsername = $parts[1]
-        sshHost     = $parts[2]
-        sshPort     = [int]$parts[3]
-        state       = "RUNNING"
-    }
-}
-
-function Get-GCloudStatus {
-    #.OUTPUTS [PSCustomObject]@{sshUsername, sshHost, sshPort, state}
     $token = & $script:GCloudCmd auth print-access-token
     if ($LASTEXITCODE -ne 0) { throw "gcloud isn't logged in. Run 'gcloud auth login'." }
-    Invoke-RestMethod -Uri 'https://cloudshell.googleapis.com/v1/users/me/environments/default' `
-                      -Headers @{ Authorization = "Bearer $token" }
+
+    $request = @{
+        Uri         = "https://cloudshell.googleapis.com/v1/users/me/environments/default$Suffix"
+        Method      = $Method
+        Headers     = @{ Authorization = "Bearer $token" }
+        ErrorAction = 'Stop'
+    }
+    if ($Method -eq 'Post') { $request.Body = '{}'; $request.ContentType = 'application/json' }
+    Invoke-RestMethod @request
+}
+
+function Get-GCloudEnvironment {
+    $ErrorActionPreference = 'Continue'   # gcloud writes progress to stderr
+    $output = & $script:GCloudCmd cloud-shell ssh --authorize-session --quiet --command=$script:GShellCmd 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Could not start Cloud Shell:`n$($output -join "`n")" }
+    Write-Verbose ($output -join "`n")
+    Invoke-GCloudApi
 }
 
 # Starts Cloud Shell, then points the normal ssh/scp code at it
@@ -278,13 +294,12 @@ function Connect-GCloudShell {
         Write-Out "`nStarting Cloud Shell..."
         $shell = Get-GCloudEnvironment
 
-        #? Redundant check kept for compatibility with Get-GCloudStatus
         if ($shell.state -ne 'RUNNING') { throw "Cloud Shell is $($shell.state), not RUNNING." }
         if (-not (Test-Path -LiteralPath $key)) { throw "SSH key not found: $key" }
 
         # Save the new host key, then cache the address only if the login works
         if (-not (Test-GCloudLogin $shell $knownHosts $key 'accept-new')) { throw "Cloud Shell started, but SSH login failed." }
-        $shell | Select-Object sshHost, sshPort, sshUsername | ConvertTo-Json > $cacheFile
+        $shell | Select-Object sshHost, sshPort, sshUsername | ConvertTo-Json | Set-Content -LiteralPath $cacheFile -Encoding Unicode
     }
 
     $script:HostName = $shell.sshHost
@@ -368,24 +383,8 @@ function Invoke-WakeIf {
 # Sends Wake packet and awaits a response
 function Invoke-Wake {
     if ($isGCloud) {
-        Write-Out "`nSending start request to ${BLUE}Google Cloud Shell${RESET}..." -nl
-
-        $job = Start-Job -ArgumentList $script:GCloudCmd, $script:GShellCmd -ScriptBlock {
-            param($GCloudCmd, $GShellCmd)
-            & $GCloudCmd cloud-shell ssh `
-                --authorize-session --quiet `
-                --ssh-flag="-n" --ssh-flag="-T" `
-                --command=$GShellCmd *>$null
-        }
-
-        try {
-            $null = Wait-Job -Job $job -Timeout 10
-            Stop-Job -Job $job -ErrorAction SilentlyContinue
-        } finally {
-            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
-        }
-
-        Write-Out "done`n${GREEN}Cloud Shell start request sent (VM will keep booting in the background)."
+        $null = Invoke-GCloudApi ':start' 'Post'
+        Write-Out "`n${GREEN}Cloud Shell start requested."
         return
     }
 
@@ -456,7 +455,7 @@ function Start-Rdp {
         "username:s:$User"
         "prompt for credentials:i:0"
         "authentication level:i:2"
-    ) > $rdpFile
+    ) | Set-Content -LiteralPath $rdpFile -Encoding Unicode
 
     Write-Connection $TargetHost $TargetPort $User
     try {
@@ -571,7 +570,9 @@ function Invoke-Status {
     $h = [ordered]@{}
 
     if ($isGCloud) {
-        $h['Cloud Shell'] = "${BOLD}$((Get-GCloudStatus).state)${RESET}"
+        $state = (Invoke-GCloudApi).state
+        $color = if ($state -eq 'RUNNING') { $GREEN } else { $RED }
+        $h['Cloud Shell'] = "${BOLD}${color}$state${RESET}"
     } else {
         $ssh = Resolve-Target -PortKey 'sshPort'
         $state = if (Test-Ping $ssh.Host) { "${GREEN}REPLIES" } else { "${RED}NO REPLY" }
@@ -580,7 +581,6 @@ function Invoke-Status {
         foreach ($name in 'sshPort', 'rdpPort') {
             $target = Resolve-Target -PortKey $name
             $up = Test-TcpPort $target.Host $target.Port
-
             $state = if ($up) { "${GREEN}ONLINE" } else { "${RED}OFFLINE" }
             $h["$($target.Host):$($target.Port)"] = "${BOLD}$state${RESET}"
         }
@@ -673,12 +673,18 @@ try {
         $Action = @($menu.Keys)[[int]$choice - 1]
     }
 
-    if (-not $Mode -and -not $HostName) {
-        $choice = Read-Choice -Prompt "Select connection mode:" -Options @(
-            "LAN ($($cfg.local.host))",
-            "WAN ($($cfg.public.host))"
-        )
-        $Mode = if ($choice -eq '1') { 'lan' } else { 'wan' }
+    if (-not $Mode) {
+        if (-not $HostName) {
+            $choice = Read-Choice -Prompt "Select connection mode:" -Options @(
+                "LAN ($($cfg.local.host))",
+                "WAN ($($cfg.public.host))"
+            )
+            $Mode = if ($choice -eq '1') { 'lan' } else { 'wan' }
+        }
+        elseif (-not (Test-GCloudShell $HostName)) {
+            $Mode = Get-HostMode $HostName
+            if ($Mode) { Write-Verbose "Auto-detected: ${BOLD}$($Mode.ToUpper())${RESET}" }
+        }
     }
 
     $section    = if ($Mode -eq 'wan') { 'public' } else { 'local' }
@@ -686,8 +692,8 @@ try {
     $isGCloud   = Test-GCloudShell $targetName
 
     if ($isGCloud) {
-        if ($Action -in 'sleep', 'rdp') { throw "'$Action' doesn't work with Cloud Shell." }
         $doWake = $false
+        if ($Action -in 'sleep', 'rdp') { throw "'$Action' doesn't work with Cloud Shell." }
         if ($Action -notin 'status', 'wake') { Connect-GCloudShell }
     } elseif ($Action -eq 'srdp') {
         # On the LAN there is nothing to tunnel through
