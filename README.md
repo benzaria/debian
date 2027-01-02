@@ -16,7 +16,7 @@ Control a personal Debian server from Windows with one PowerShell script: wake i
 
 **Your Windows PC**
 
-- PowerShell 7 (recommended)
+- PowerShell >5 (7 recommended)
 - OpenSSH client (`ssh`, `scp`) and Remote Desktop (`mstsc`)
 - Google Cloud CLI, only for Cloud Shell
 
@@ -31,8 +31,9 @@ For WAN use, your router must forward the SSH and Wake-on-LAN ports.
 
 ## Setup
 
-1. Clone the repository.
-2. Create `config.json` next to `debian.ps1`:
+1. Clone the repository or a release
+2. Unlock the script: `Unblock-File .\debian.ps1`
+3. Create `config.json` next to `debian.ps1`:
 
 ```json
 {
@@ -44,7 +45,7 @@ For WAN use, your router must forward the SSH and Wake-on-LAN ports.
   "maxWait": 90,
   "wake": false,
   "local": {
-    "host": "debian",
+    "host": "192.168.1.5",
     "wolPort": 9,
     "sshPort": 22,
     "rdpPort": 3389

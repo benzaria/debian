@@ -10,9 +10,9 @@
 
 [CmdletBinding()]
 param(
-    [Alias('t')][string]$Tag = "v$(Get-Date -Format 'yyyy.MM.dd-HHmm')",
+    [Alias('t')][string]$Tag = "v$(Get-Date -Format 'yyyy.MM.dd')",
     [Alias('m')][string]$Message = "Release $Tag",
-    [Alias('n')][string]$Notes = "Encrypted package (open with 7-Zip).",
+    [Alias('n')][string]$Notes = '`debian.ps1` is ready to use. The zip is private.',
 
     [switch]$Build,     # only build the script, into ./dist
     [switch]$Zip        # build and zip into ./dist, no git or release
@@ -30,18 +30,21 @@ function Build-Script {
     param([string]$Source, [string]$Destination)
 
     $code = Get-Content -LiteralPath $Source -Raw -Encoding UTF8
-    foreach ($tag in 'MAN', 'HELP', 'ANSI') {
-        $found = [regex]::Matches($code, "(?m)^.*#[ \t]*\.$tag\b[ \t]*(?:#>)?[ \t]*(?<q>['`"]?)(?<file>[^\s'`"#()]+)\k<q>[ \t]*(?:#>)?[ \t)]*(?=\r?$)")
-        if ($found.Count -ne 1) { throw "Expected one '# .$tag <file>' line in $Source, found $($found.Count)." }
+    $pattern = "(?m)^.*#[ \t]*\.INCLUDE\b[ \t]*(?:#>)?[ \t]*(?<q>['`"]?)(?<file>[^\s'`"#()]+)\k<q>[ \t]*(?:#>)?[ \t)]*(?=\r?$)"
+    $found = @([regex]::Matches($code, $pattern))
+    [array]::Reverse($found)   # bottom-up, so earlier positions stay valid
 
-        $line = $found[0]
+    foreach ($line in $found) {
         $part = Join-Path (Split-Path -Parent $Source) $line.Groups['file'].Value
-        if (-not (Test-Path -LiteralPath $part)) { throw "File named by .$tag not found: $part" }
-        $text = (Get-Content -LiteralPath $part -Raw -Encoding UTF8).Trim()
-
-        # Plain splicing: a regex replacement would mangle the '$' signs in the code
+        if (-not (Test-Path -LiteralPath $part)) { throw "Included file not found: $part" }
+        $text = "$((Get-Content -LiteralPath $part -Raw -Encoding UTF8).Trim())`n"
         $code = $code.Substring(0, $line.Index) + $text + $code.Substring($line.Index + $line.Length)
     }
+
+    if (-not $found -or $code -match '#[ \t]*\.INCLUDE\b') {
+        throw "Some .INCLUDE lines were not replaced in $Source."
+    }
+
     Set-Content -LiteralPath $Destination -Value $code -Encoding UTF8 -NoNewline
 
     $errors = $null
@@ -118,21 +121,28 @@ try {
     git push -u origin HEAD
     Assert-LastExit 'Pushing'
 
+    # Public assets: the built script, plus config templates if they exist
+    $assets = @($zipPath, $built)
+    foreach ($name in 'config.example.json', 'config.schema.json') {
+        $path = Join-Path $PSScriptRoot $name
+        if (Test-Path -LiteralPath $path) { $assets += $path }
+    }
+
     # --- Release in the current repo ---
     $json = gh release list --limit 1000 --json tagName
     Assert-LastExit 'Listing releases (run "gh auth login" if needed)'
     $existing = @(($json | ConvertFrom-Json) | ForEach-Object { $_.tagName })
 
     if ($existing -contains $Tag) {
-        gh release upload $Tag $zipPath --clobber
+        gh release upload $Tag $assets --clobber
         Assert-LastExit 'Uploading the asset'
     } else {
         $head = git rev-parse HEAD
         Assert-LastExit 'Reading the current commit'
-        gh release create $Tag $zipPath --target $head --title $Tag --notes $Notes
+        gh release create $Tag $assets --target $head --title $Tag --notes $Notes
         Assert-LastExit 'Creating the release'
     }
-    Write-Host "Published debian.zip to release $Tag" -ForegroundColor Green
+    Write-Host "Published $($assets.Count) files to release $Tag" -ForegroundColor Green
 } finally {
     if (-not $keep -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage -Recurse -Force }
     Pop-Location

@@ -1,0 +1,22 @@
+{
+  "$schema": "./config.schema.json",
+  "user": "your-user",
+  "key": null,
+  "mac": "AA:BB:CC:DD:EE:FF",
+  "broadcast": "192.168.1.255",
+  "maxWait": 90,
+  "wake": false,
+  "local": {
+    "host": "192.168.1.5",
+    "wolPort": 9,
+    "sshPort": 22,
+    "rdpPort": 3389
+  },
+  "public": {
+    "host": "example.ddns.net",
+    "wolPort": 9999,
+    "sshPort": 2222,
+    "rdpPort": 3333,
+    "tunnelPort": 3390
+  }
+}
